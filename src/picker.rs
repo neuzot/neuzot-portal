@@ -5,13 +5,14 @@ use std::path::PathBuf;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use crossterm::style::{Color, Print, ResetColor, SetAttribute, SetForegroundColor, Attribute};
+use crossterm::execute;
+use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{
     self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use crossterm::execute;
 
 use crate::backend::PickerMode;
+use crate::store_client::{StoreClient, StoreObjectInfo};
 
 #[derive(Debug, Clone)]
 pub struct PickerCliArgs {
@@ -23,6 +24,12 @@ pub struct PickerCliArgs {
     pub default_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Objects,
+    Files,
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     name: String,
@@ -32,6 +39,11 @@ struct Entry {
 
 struct PickerState {
     args: PickerCliArgs,
+    view: ViewMode,
+    store: Option<StoreClient>,
+    spaces: Vec<String>,
+    active_space_idx: usize,
+    objects: Vec<StoreObjectInfo>,
     cwd: PathBuf,
     entries: Vec<Entry>,
     filtered: Vec<usize>,
@@ -53,8 +65,37 @@ impl PickerState {
         };
         let save_name = args.default_name.clone();
         let editing_save_name = args.mode == PickerMode::Save;
+
+        let store = if args.mode == PickerMode::Open {
+            StoreClient::connect()
+        } else {
+            None
+        };
+        let mut spaces = vec!["All".to_string()];
+        let mut initial_objects = Vec::new();
+        if let Some(ref client) = store {
+            for sp in client.list_spaces() {
+                if !spaces.contains(&sp.name) {
+                    spaces.push(sp.name);
+                }
+            }
+            initial_objects = client.list_objects("", 60);
+        }
+
+        // Default to No-FS Objects view when opening files and store has objects.
+        let view = if args.mode == PickerMode::Open && !initial_objects.is_empty() {
+            ViewMode::Objects
+        } else {
+            ViewMode::Files
+        };
+
         let mut st = Self {
             args,
+            view,
+            store,
+            spaces,
+            active_space_idx: 0,
+            objects: initial_objects,
             cwd,
             entries: Vec::new(),
             filtered: Vec::new(),
@@ -68,6 +109,26 @@ impl PickerState {
         };
         st.reload_entries();
         st
+    }
+
+    fn reload_objects(&mut self) {
+        let Some(ref client) = self.store else {
+            self.objects.clear();
+            return;
+        };
+        if !self.query.trim().is_empty() {
+            self.objects = client.search(&self.query, 60);
+        } else {
+            let sp = self
+                .spaces
+                .get(self.active_space_idx)
+                .map(String::as_str)
+                .unwrap_or("All");
+            let filter = if sp == "All" { "" } else { sp };
+            self.objects = client.list_objects(filter, 60);
+        }
+        self.cursor = 0;
+        self.scroll = 0;
     }
 
     fn reload_entries(&mut self) {
@@ -114,12 +175,7 @@ impl PickerState {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                if q.is_empty() {
-                    return true;
-                }
-                fuzzy_contains(&e.name.to_lowercase(), &q)
-            })
+            .filter(|(_, e)| q.is_empty() || fuzzy_contains(&e.name.to_lowercase(), &q))
             .map(|(i, _)| i)
             .collect();
         self.cursor = 0;
@@ -128,6 +184,10 @@ impl PickerState {
 
     fn selected_entry(&self) -> Option<&Entry> {
         self.filtered.get(self.cursor).and_then(|&i| self.entries.get(i))
+    }
+
+    fn selected_object(&self) -> Option<&StoreObjectInfo> {
+        self.objects.get(self.cursor)
     }
 
     fn enter_dir(&mut self, dir: PathBuf) {
@@ -195,13 +255,114 @@ fn run_loop(stdout: &mut io::Stdout, st: &mut PickerState) -> io::Result<Option<
     }
 }
 
-/// Returns `Some(Some(paths))` to confirm, `Some(None)` to cancel, `None` to continue.
 fn handle_key(st: &mut PickerState, key: KeyEvent) -> Option<Option<Vec<PathBuf>>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     match key.code {
         KeyCode::Esc => return Some(None),
         KeyCode::Char('c') if ctrl => return Some(None),
+        KeyCode::Char('f') if ctrl && st.args.mode == PickerMode::Open && st.store.is_some() => {
+            st.view = match st.view {
+                ViewMode::Objects => ViewMode::Files,
+                ViewMode::Files => ViewMode::Objects,
+            };
+            st.query.clear();
+            st.cursor = 0;
+            st.scroll = 0;
+            if st.view == ViewMode::Objects {
+                st.reload_objects();
+            } else {
+                st.refilter();
+            }
+            return None;
+        }
+        _ => {}
+    }
+
+    if st.view == ViewMode::Objects {
+        return handle_objects_key(st, key, ctrl);
+    }
+    handle_files_key(st, key, ctrl)
+}
+
+fn handle_objects_key(
+    st: &mut PickerState,
+    key: KeyEvent,
+    ctrl: bool,
+) -> Option<Option<Vec<PathBuf>>> {
+    match key.code {
+        KeyCode::Up => st.cursor = st.cursor.saturating_sub(1),
+        KeyCode::Char('k') if ctrl => st.cursor = st.cursor.saturating_sub(1),
+        KeyCode::Down => {
+            if st.cursor + 1 < st.objects.len() {
+                st.cursor += 1;
+            }
+        }
+        KeyCode::Char('j') if ctrl => {
+            if st.cursor + 1 < st.objects.len() {
+                st.cursor += 1;
+            }
+        }
+        KeyCode::Left => {
+            if !st.spaces.is_empty() {
+                st.active_space_idx =
+                    (st.active_space_idx + st.spaces.len() - 1) % st.spaces.len();
+                st.reload_objects();
+            }
+        }
+        KeyCode::Right => {
+            if !st.spaces.is_empty() {
+                st.active_space_idx = (st.active_space_idx + 1) % st.spaces.len();
+                st.reload_objects();
+            }
+        }
+        KeyCode::Char(' ') | KeyCode::Tab if st.args.multiple => {
+            if let Some(obj) = st.selected_object().cloned() {
+                let p = PathBuf::from(&obj.backing_path);
+                if !st.marked.remove(&p) {
+                    st.marked.insert(p);
+                }
+                if st.cursor + 1 < st.objects.len() {
+                    st.cursor += 1;
+                }
+            }
+        }
+        KeyCode::Char('s') if ctrl => {
+            if !st.marked.is_empty() {
+                return Some(Some(st.marked.iter().cloned().collect()));
+            }
+        }
+        KeyCode::Enter => {
+            if !st.marked.is_empty() {
+                return Some(Some(st.marked.iter().cloned().collect()));
+            }
+            if let Some(obj) = st.selected_object().cloned() {
+                if let Some(ref client) = st.store {
+                    client.touch(obj.id);
+                }
+                return Some(Some(vec![PathBuf::from(obj.backing_path)]));
+            }
+        }
+        KeyCode::Backspace => {
+            if st.query.pop().is_some() {
+                st.reload_objects();
+            }
+        }
+        KeyCode::Char(c) if !ctrl => {
+            st.query.push(c);
+            st.reload_objects();
+        }
+        _ => {}
+    }
+    None
+}
+
+fn handle_files_key(
+    st: &mut PickerState,
+    key: KeyEvent,
+    ctrl: bool,
+) -> Option<Option<Vec<PathBuf>>> {
+    match key.code {
         KeyCode::Char('.') if ctrl => {
             st.show_hidden = !st.show_hidden;
             st.reload_entries();
@@ -238,7 +399,6 @@ fn handle_key(st: &mut PickerState, key: KeyEvent) -> Option<Option<Vec<PathBuf>
         _ => {}
     }
 
-    // Save-filename input mode
     if st.editing_save_name {
         match key.code {
             KeyCode::Enter => {
@@ -261,14 +421,9 @@ fn handle_key(st: &mut PickerState, key: KeyEvent) -> Option<Option<Vec<PathBuf>
         return None;
     }
 
-    // List navigation & filter mode
     match key.code {
-        KeyCode::Up => {
-            st.cursor = st.cursor.saturating_sub(1);
-        }
-        KeyCode::Char('k') if ctrl => {
-            st.cursor = st.cursor.saturating_sub(1);
-        }
+        KeyCode::Up => st.cursor = st.cursor.saturating_sub(1),
+        KeyCode::Char('k') if ctrl => st.cursor = st.cursor.saturating_sub(1),
         KeyCode::Down => {
             if st.cursor + 1 < st.filtered.len() {
                 st.cursor += 1;
@@ -360,17 +515,36 @@ fn render(stdout: &mut io::Stdout, st: &mut PickerState) -> io::Result<()> {
 
     execute!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
 
-    // Header
-    let mode_tag = match st.args.mode {
-        PickerMode::Open => if st.args.multiple { "OPEN MULTIPLE" } else { "OPEN FILE" },
-        PickerMode::Save => "SAVE FILE",
-        PickerMode::Directory => "SELECT DIR",
+    let mode_tag = match (st.view, st.args.mode) {
+        (ViewMode::Objects, _) => "NEUZOT OBJECTS · No-FS",
+        (ViewMode::Files, PickerMode::Open) if st.args.multiple => "POSIX FILES (MULTI)",
+        (ViewMode::Files, PickerMode::Open) => "POSIX FILES",
+        (_, PickerMode::Save) => "SAVE FILE (AUTO-INDEX)",
+        (_, PickerMode::Directory) => "SELECT DIR",
     };
     let title = if st.args.title.is_empty() {
         "Neuzot 0S Picker"
     } else {
         &st.args.title
     };
+
+    let subtitle = if st.view == ViewMode::Objects {
+        st.spaces
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                if i == st.active_space_idx {
+                    format!("[{name}]")
+                } else {
+                    format!(" {name} ")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        st.cwd.display().to_string()
+    };
+
     execute!(
         stdout,
         SetForegroundColor(ice),
@@ -379,51 +553,80 @@ fn render(stdout: &mut io::Stdout, st: &mut PickerState) -> io::Result<()> {
         SetAttribute(Attribute::Reset),
         MoveTo(0, 1),
         SetForegroundColor(muted),
-        Print(truncate(&format!("  {}", st.cwd.display()), cols)),
+        Print(truncate(&format!("  {subtitle}"), cols)),
         MoveTo(0, 2),
         SetForegroundColor(accent),
-        Print(truncate(&format!("  Filter > {}", st.query), cols)),
+        Print(truncate(&format!("  Search > {}", st.query), cols)),
         ResetColor
     )?;
 
-    // File list
-    for row in 0..list_height {
-        let idx = st.scroll + row;
-        let y = (header_lines + row) as u16;
-        execute!(stdout, MoveTo(0, y))?;
-        let Some(&entry_idx) = st.filtered.get(idx) else {
-            continue;
-        };
-        let entry = &st.entries[entry_idx];
-        let is_cur = idx == st.cursor && !st.editing_save_name;
-        let is_marked = st.marked.contains(&entry.path);
-        let mark_str = if is_marked { "*" } else { " " };
-        let prefix = if is_cur { ">" } else { " " };
-        let icon = if entry.is_dir { "/" } else { "" };
-        let line = format!(" {prefix}{mark_str} {}{icon}", entry.name);
-
-        if is_cur {
-            execute!(
-                stdout,
-                SetForegroundColor(ice),
-                SetAttribute(Attribute::Bold),
-                Print(truncate(&line, cols)),
-                SetAttribute(Attribute::Reset),
-                ResetColor
-            )?;
-        } else if entry.is_dir {
-            execute!(
-                stdout,
-                SetForegroundColor(accent),
-                Print(truncate(&line, cols)),
-                ResetColor
-            )?;
-        } else {
-            execute!(stdout, Print(truncate(&line, cols)))?;
+    if st.view == ViewMode::Objects {
+        for row in 0..list_height {
+            let idx = st.scroll + row;
+            let y = (header_lines + row) as u16;
+            execute!(stdout, MoveTo(0, y))?;
+            let Some(obj) = st.objects.get(idx) else {
+                continue;
+            };
+            let is_cur = idx == st.cursor;
+            let p = PathBuf::from(&obj.backing_path);
+            let mark_str = if st.marked.contains(&p) { "*" } else { " " };
+            let prefix = if is_cur { ">" } else { " " };
+            let spaces_tag = if obj.spaces.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", obj.spaces.join(", "))
+            };
+            let line = format!(" {prefix}{mark_str} {}{spaces_tag}", obj.title);
+            if is_cur {
+                execute!(
+                    stdout,
+                    SetForegroundColor(ice),
+                    SetAttribute(Attribute::Bold),
+                    Print(truncate(&line, cols)),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+            } else {
+                execute!(stdout, Print(truncate(&line, cols)))?;
+            }
+        }
+    } else {
+        for row in 0..list_height {
+            let idx = st.scroll + row;
+            let y = (header_lines + row) as u16;
+            execute!(stdout, MoveTo(0, y))?;
+            let Some(&entry_idx) = st.filtered.get(idx) else {
+                continue;
+            };
+            let entry = &st.entries[entry_idx];
+            let is_cur = idx == st.cursor && !st.editing_save_name;
+            let mark_str = if st.marked.contains(&entry.path) { "*" } else { " " };
+            let prefix = if is_cur { ">" } else { " " };
+            let icon = if entry.is_dir { "/" } else { "" };
+            let line = format!(" {prefix}{mark_str} {}{icon}", entry.name);
+            if is_cur {
+                execute!(
+                    stdout,
+                    SetForegroundColor(ice),
+                    SetAttribute(Attribute::Bold),
+                    Print(truncate(&line, cols)),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+            } else if entry.is_dir {
+                execute!(
+                    stdout,
+                    SetForegroundColor(accent),
+                    Print(truncate(&line, cols)),
+                    ResetColor
+                )?;
+            } else {
+                execute!(stdout, Print(truncate(&line, cols)))?;
+            }
         }
     }
 
-    // Footer
     let footer_y = (rows.saturating_sub(footer_lines)) as u16;
     if st.args.mode == PickerMode::Save {
         let focus_hint = if st.editing_save_name { "[TYPING]" } else { "[Tab to edit]" };
@@ -436,18 +639,18 @@ fn render(stdout: &mut io::Stdout, st: &mut PickerState) -> io::Result<()> {
         )?;
     }
 
-    let help = match st.args.mode {
-        PickerMode::Open if st.args.multiple => {
-            "  Enter: open/confirm | Space: mark | Ctrl+S: confirm marked | Ctrl+.: hidden | Esc: cancel"
+    let help = match (st.view, st.args.mode) {
+        (ViewMode::Objects, _) => {
+            "  Enter: open | Left/Right: switch Space | Ctrl+F: POSIX folders | Esc: cancel"
         }
-        PickerMode::Open => {
-            "  Enter: open/select | Left/BS: up | Ctrl+.: hidden | Esc: cancel"
+        (ViewMode::Files, PickerMode::Open) => {
+            "  Enter: open/select | Left/BS: up | Ctrl+F: No-FS Objects | Ctrl+.: hidden | Esc: cancel"
         }
-        PickerMode::Save => {
-            "  Tab: toggle list/filename | Enter/Ctrl+S: save | Ctrl+.: hidden | Esc: cancel"
+        (_, PickerMode::Save) => {
+            "  Tab: toggle list/filename | Enter/Ctrl+S: save (+auto-index) | Esc: cancel"
         }
-        PickerMode::Directory => {
-            "  Enter: enter dir | Ctrl+S: select current dir | Ctrl+.: hidden | Esc: cancel"
+        (_, PickerMode::Directory) => {
+            "  Enter: enter dir | Ctrl+S: select current dir | Esc: cancel"
         }
     };
     let help_y = (rows.saturating_sub(1)) as u16;

@@ -49,6 +49,7 @@ impl FileChooserPortal {
             .await
             .unwrap_or(false);
 
+        let mode = req.mode;
         let result = self.backend.pick(req, cancel).await;
 
         if registered {
@@ -57,6 +58,11 @@ impl FileChooserPortal {
 
         match result {
             Ok(PickerOutcome::Selected(paths)) => {
+                if mode == PickerMode::Save {
+                    for p in &paths {
+                        crate::store_client::register_saved_path_async(conn, p).await;
+                    }
+                }
                 let uris: Vec<String> = paths.iter().map(|p| path_to_file_uri(p)).collect();
                 let mut results: HashMap<String, OwnedValue> = HashMap::new();
                 if let Ok(val) = OwnedValue::try_from(Value::from(uris)) {

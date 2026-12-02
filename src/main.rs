@@ -1,6 +1,7 @@
 mod backend;
 mod picker;
 mod portal;
+mod store_client;
 mod uri;
 
 use std::process::ExitCode;
