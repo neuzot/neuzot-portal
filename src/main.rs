@@ -14,8 +14,7 @@ use portal::settings::SettingsPortal;
 const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.neuzot";
 const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.first().map(String::as_str) == Some("picker") {
@@ -35,7 +34,14 @@ async fn main() -> ExitCode {
         }
     }
 
-    if let Err(e) = serve_portal().await {
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("[neuzot-portal] tokio runtime error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = rt.block_on(serve_portal()) {
         eprintln!("[neuzot-portal] fatal: {e}");
         return ExitCode::from(1);
     }
