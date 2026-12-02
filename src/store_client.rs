@@ -89,7 +89,8 @@ pub async fn register_saved_path_async(conn: &zbus::Connection, path: &std::path
     let _ = proxy
         .call::<_, _, String>(
             "RegisterObject",
-            &(title.as_str(), backing.as_str(), "application/octet-stream", tags, "Inbox"),
+            // Empty space string auto-assigns to the currently active Space in neuzot-store.
+            &(title.as_str(), backing.as_str(), "application/octet-stream", tags, ""),
         )
         .await;
 }
