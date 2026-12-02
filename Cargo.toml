@@ -1,0 +1,16 @@
+[package]
+name = "neuzot-portal"
+version = "0.1.0"
+edition = "2024"
+description = "Neuzot 0S native XDG Desktop Portal backend (FileChooser & Settings) with built-in TUI picker"
+
+[dependencies]
+crossterm = "0.28"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
